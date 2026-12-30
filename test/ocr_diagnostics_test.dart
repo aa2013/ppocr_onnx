@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ppocr_onnx/src/ocr/ocr_diagnostics.dart';
 import 'package:ppocr_onnx/src/widgets/ocr_timing_details.dart';

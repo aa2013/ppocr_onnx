@@ -32,6 +32,7 @@ dependencies:
   file_picker: ^13.3.0
   image: ^4.8.0
 
+  material_ui: ^1.0.1
 dev_dependencies:
   integration_test:
     sdk: flutter
