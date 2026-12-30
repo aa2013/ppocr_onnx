@@ -94,10 +94,9 @@ class OcrPreprocessor {
       data: data,
       width: inputW,
       height: inputH,
-      // 检测输出与输入网格一一对应，补边区域也参与映射，
-      // 因此原图坐标需按「原始尺寸 / 输入尺寸」整体换算。
-      scaleX: srcW / inputW,
-      scaleY: srcH / inputH,
+      // 补边不参与缩放，检测网格中的有效图像尺寸决定回原图的比例。
+      scaleX: srcW / resizedW,
+      scaleY: srcH / resizedH,
     );
   }
 
@@ -110,26 +109,24 @@ class OcrPreprocessor {
   /// 高度不能改：模型的输入高度是固定的 48，抬高会被 ORT 直接拒绝。
   static Float32List buildRecInput(img.Image source, List<ui.Offset> quad) {
     final List<ui.Offset> ordered = orderQuadByYThenX(quad);
-    final ({int width, int height}) cropSize = cropSizeOf(ordered);
-    if (cropSize.width <= 0 || cropSize.height <= 0) {
+    final RecGeometry geometry = recGeometryOf(ordered);
+    if (geometry.copyWidth <= 0) {
       return Float32List(0);
     }
 
     final img.Image crop = cropByPerspective(
       source,
       ordered,
-      cropSize.width,
-      cropSize.height,
+      geometry.cropWidth,
+      geometry.cropHeight,
     );
 
-    // 等比缩放到固定高度；超宽文本只能横向压缩，否则张量尺寸失控。
-    final double ratio = recInputHeight / crop.height;
-    final int scaledW = (crop.width * ratio).toInt();
-    final int outW = math.max(recMinInputWidth, math.min(scaledW, recMaxInputWidth));
+    // 超长行整行横向压缩到有效列数，短行仅在右侧补白。
+    final int outW = geometry.outWidth;
     const int outH = recInputHeight;
     final img.Image resized = img.copyResize(
       crop,
-      width: scaledW.clamp(1, recMaxInputWidth),
+      width: geometry.copyWidth,
       height: outH,
       interpolation: img.Interpolation.linear,
     );
@@ -158,20 +155,79 @@ class OcrPreprocessor {
     return data;
   }
 
-  /// 识别输入的目标宽度，必须与 [buildRecInput] 返回的张量宽度一致。
-  static int recOutputWidth(List<ui.Offset> quad) {
+  /// 识别输入的目标宽度，与实际构造张量共用同一份几何计算。
+  static int recOutputWidth(List<ui.Offset> quad) => recGeometryOf(quad).outWidth;
+
+  /// 识别输入的几何关系，用于把模型输出的时间步换算回裁剪图与原图的横向位置。
+  ///
+  /// 换算链路：时间步 → 识别输入列 → 裁剪图列 → 透视回投。
+  /// 有效列不足张量宽度时只在右侧补白，超长行则整行横向压缩到宽度上限。
+  static RecGeometry recGeometryOf(List<ui.Offset> quad) {
+    if (quad.length != 4 || quad.any((point) => !point.dx.isFinite || !point.dy.isFinite)) {
+      return const RecGeometry(cropWidth: 0, cropHeight: 0, scaledWidth: 0, outWidth: recMinInputWidth, copyWidth: 0);
+    }
     final List<ui.Offset> ordered = orderQuadByYThenX(quad);
     final ({int width, int height}) cropSize = cropSizeOf(ordered);
     if (cropSize.width <= 0 || cropSize.height <= 0) {
-      return recMinInputWidth;
+      return const RecGeometry(
+        cropWidth: 0,
+        cropHeight: 0,
+        scaledWidth: 0,
+        outWidth: recMinInputWidth,
+        copyWidth: 0,
+      );
     }
-    final int scaledW = (cropSize.width * (recInputHeight / cropSize.height)).toInt();
-    return math.max(recMinInputWidth, math.min(scaledW, recMaxInputWidth));
+    final double ratio = recInputHeight / cropSize.height;
+    final int scaledWidth = (cropSize.width * ratio).toInt();
+    final int outWidth = math.max(recMinInputWidth, math.min(scaledWidth, recMaxInputWidth));
+    return RecGeometry(
+      cropWidth: cropSize.width,
+      cropHeight: cropSize.height,
+      scaledWidth: scaledWidth,
+      outWidth: outWidth,
+      copyWidth: math.min(scaledWidth.clamp(1, recMaxInputWidth), outWidth),
+    );
+  }
+
+  /// 把识别输入的列边界 [column] 换算为裁剪图的像素边界坐标。
+  ///
+  /// 有效图像始终完整占据 [RecGeometry.copyWidth] 列；补白区夹到右边界。
+  /// 透视变换使用像素索引，调用方需把 `0…cropWidth` 转成 `0…cropWidth-1`。
+  static double cropXOfColumn(num column, RecGeometry geometry) {
+    if (geometry.cropWidth <= 0 || geometry.copyWidth <= 0) {
+      return 0;
+    }
+    final double x = column * geometry.cropWidth / geometry.copyWidth;
+    return x.clamp(0.0, geometry.cropWidth.toDouble());
   }
 
   /// 把数值向上对齐到 [unit] 的整数倍。
   static int _alignUp(int value, int unit) =>
       ((value + unit - 1) ~/ unit) * unit;
+}
+
+/// 识别输入的几何关系：裁剪图尺寸、缩放后宽度与张量内实际有效宽度。
+class RecGeometry {
+  const RecGeometry({
+    required this.cropWidth,
+    required this.cropHeight,
+    required this.scaledWidth,
+    required this.outWidth,
+    required this.copyWidth,
+  });
+
+  /// 透视裁剪后的宽高，原图坐标系下的像素数。
+  final int cropWidth;
+  final int cropHeight;
+
+  /// 裁剪图等比缩放到固定高度后的宽度，可能超过张量宽度上限。
+  final int scaledWidth;
+
+  /// 识别输入张量的宽度。
+  final int outWidth;
+
+  /// 裁剪图在张量内真正占用的列数，其余列为补白。
+  final int copyWidth;
 }
 
 /// 检测模型输入张量及其与原始图片的坐标换算比例。

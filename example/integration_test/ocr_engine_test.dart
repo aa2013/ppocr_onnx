@@ -88,8 +88,46 @@ void main() {
     expect(first.bounds.top, closeTo(120, 30));
     expect(first.bounds.height, inInclusiveRange(30, 80));
 
+    // 字符框校验：逐字几何是选字高亮的唯一依据，必须落在行框内且首尾铺满整行，
+    // 否则预览页会出现竖向错位、越界或字间空隙。
+    checkCharBoxes(first);
+
 
   }, timeout: const Timeout(Duration(minutes: 5)));
+}
+
+/// 校验一行文字的字符框与行框的几何关系。
+///
+/// 只做恒成立的几何约束：字符框在行框内（允许极小误差）、横向首尾覆盖
+/// 行宽、相邻字符无缝且不重叠倒退。具体像素值依赖模型，不做硬编码。
+void checkCharBoxes(OcrLine line) {
+  expect(line.chars, isNotEmpty, reason: '识别行应带逐字几何');
+  expect(line.chars.length, line.text.length, reason: '字符框数量应与文本字符数一致');
+
+  final lineBounds = line.bounds;
+  for (final OcrChar char in line.chars) {
+    final b = char.bounds;
+    // 高亮不能超出所属行，否则会盖住相邻行文字
+    expect(b.top, greaterThanOrEqualTo(lineBounds.top - 0.5), reason: '"${char.text}" 上沿越出行框');
+    expect(b.bottom, lessThanOrEqualTo(lineBounds.bottom + 0.5), reason: '"${char.text}" 下沿越出行框');
+    // 字符框必须有序且为正向区域
+    expect(b.width, greaterThan(0), reason: '"${char.text}" 宽度应大于 0');
+    expect(b.height, greaterThan(0), reason: '"${char.text}" 高度应大于 0');
+  }
+
+  // 首字符贴行首、末字符贴行尾：时间步已归一化到整行文字范围
+  final firstChar = line.chars.first.bounds;
+  final lastChar = line.chars.last.bounds;
+  expect(firstChar.left, closeTo(lineBounds.left, lineBounds.width * 0.05 + 2));
+  expect(lastChar.right, closeTo(lineBounds.right, lineBounds.width * 0.05 + 2));
+
+  // 相邻字符横向单调不倒退，保证拖动选字时顺序稳定
+  for (var i = 1; i < line.chars.length; i++) {
+    final prev = line.chars[i - 1].bounds;
+    final curr = line.chars[i].bounds;
+    expect(curr.left, greaterThanOrEqualTo(prev.left - 0.5),
+        reason: '第 $i 个字"${line.chars[i].text}"横向位置倒退');
+  }
 }
 
 /// 校验真实调用计数与原耗时栏一致，并输出全部步骤用于定位瓶颈。

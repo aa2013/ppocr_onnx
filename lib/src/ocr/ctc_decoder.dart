@@ -47,15 +47,23 @@ class CtcDecoder {
   /// [timesteps] 为时间步数量，[classCount] 为每个时间步的类别数，
   /// [data] 为按 `[T, C]` 顺序展开的扁平数据。返回文本与平均置信度。
   /// 可直接读取插件的数值列表，避免为解码再创建整份 Float32 数组。
+  ///
+  /// 同时记录每个输出字符占据的时间步区间 [DecodedChar.startStep]、
+  /// [DecodedChar.endStep]，供上层把字符映射回图像的横向列区间。
   DecodedText decode(List<num> data, int timesteps, int classCount) {
     if (classCount <= 1 || timesteps <= 0) {
-      return const DecodedText(text: '', confidence: 0);
+      return const DecodedText(text: '', confidence: 0, chars: <DecodedChar>[]);
     }
 
     final StringBuffer buffer = StringBuffer();
+    final List<DecodedChar> chars = <DecodedChar>[];
     double scoreSum = 0;
     int scoreCount = 0;
     int previousIndex = -1;
+    // 当前字符所属类别与其累计置信度，被同字符的后续时间步持续扩大区间。
+    int currentIndex = -1;
+    double currentScoreSum = 0;
+    int currentScoreCount = 0;
 
     for (int t = 0; t < timesteps; t++) {
       final int offset = t * classCount;
@@ -71,9 +79,31 @@ class CtcDecoder {
 
       // CTC 规则：跳过空白符，并合并连续重复的同一字符。
       if (bestIndex != blankIndex && bestIndex != previousIndex) {
-        buffer.write(_characterAt(bestIndex, classCount));
+        final String character = _characterAt(bestIndex, classCount);
+        buffer.write(character);
         scoreSum += bestScore;
         scoreCount++;
+        currentIndex = bestIndex;
+        currentScoreSum = bestScore;
+        currentScoreCount = 1;
+        // 步区间按半开区间 [start, end) 记录，起始时间步即当前时间步。
+        chars.add(DecodedChar(
+          text: character,
+          startStep: t,
+          endStep: t + 1,
+          confidence: bestScore,
+        ));
+      } else if (bestIndex != blankIndex && bestIndex == currentIndex) {
+        // 同一字符连续占用的时间步向右延伸区间，置信度按步数平均。
+        currentScoreSum += bestScore;
+        currentScoreCount++;
+        final DecodedChar last = chars.last;
+        chars[chars.length - 1] = DecodedChar(
+          text: last.text,
+          startStep: last.startStep,
+          endStep: t + 1,
+          confidence: currentScoreSum / currentScoreCount,
+        );
       }
       previousIndex = bestIndex;
     }
@@ -81,6 +111,7 @@ class CtcDecoder {
     return DecodedText(
       text: buffer.toString(),
       confidence: scoreCount == 0 ? 0 : scoreSum / scoreCount,
+      chars: chars,
     );
   }
 
@@ -98,8 +129,36 @@ class CtcDecoder {
 
 /// 单行文本的解码结果。
 class DecodedText {
-  const DecodedText({required this.text, required this.confidence});
+  const DecodedText({
+    required this.text,
+    required this.confidence,
+    this.chars = const <DecodedChar>[],
+  });
 
   final String text;
+  final double confidence;
+
+  /// 解码出的字符序列及其时间步区间，顺序与 [text] 的字符顺序一致。
+  final List<DecodedChar> chars;
+}
+
+/// 单个输出字符及其在识别输出中占据的时间步区间。
+class DecodedChar {
+  const DecodedChar({
+    required this.text,
+    required this.startStep,
+    required this.endStep,
+    required this.confidence,
+  });
+
+  final String text;
+
+  /// 起始时间步，闭区间端点。
+  final int startStep;
+
+  /// 结束时间步，开区间端点，实际占用 `[startStep, endStep)`。
+  final int endStep;
+
+  /// 该字符各时间步最高概率的平均值。
   final double confidence;
 }

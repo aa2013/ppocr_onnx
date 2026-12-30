@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'ctc_decoder.dart';
 import 'ocr_geometry.dart';
 import 'perspective.dart';
 
@@ -33,10 +34,17 @@ class MergedRegion {
     required this.polygon,
     required this.branches,
     required this.score,
+    required this.textPolygon,
   });
 
   /// 识别窗（已含四周与行向外扩），原图坐标系。
   List<ui.Offset> polygon;
+
+  /// 文字本身的外接多边形（未加识别窗 padding），原图坐标系。
+  ///
+  /// 对外展示文字位置时必须用它而不是 [polygon]：识别窗为了给识别模型留
+  /// 上下文向四周扩过，纵向常比文字行高出一倍，画出来会盖住相邻行。
+  List<ui.Offset> textPolygon;
 
   /// 贡献过这个区域的分支配置下标。
   final Set<int> branches;
@@ -45,6 +53,9 @@ class MergedRegion {
   double score;
 
   ui.Rect get bounds => OcrGeometry.boundsOf(polygon);
+
+  /// 文字本身的外接矩形。
+  ui.Rect get textBounds => OcrGeometry.boundsOf(textPolygon);
 }
 
 /// 候选合并参数。
@@ -103,6 +114,7 @@ class BoxMerger {
       if (host == null) {
         regions.add(MergedRegion(
           polygon: List<ui.Offset>.of(box.polygon),
+          textPolygon: List<ui.Offset>.of(box.polygon),
           branches: <int>{box.branchIndex},
           score: box.score,
         ));
@@ -110,8 +122,9 @@ class BoxMerger {
       }
       host.branches.add(box.branchIndex);
       host.score = math.max(host.score, box.score);
-      // 同一行被切碎时，碎片框要并进整行：取两者的外包矩形能保住两侧的字。
+      // 成员框共同确定包围范围，最小面积方向保留文字行的倾斜。
       host.polygon = _unionPolygon(host.polygon, box.polygon);
+      host.textPolygon = _unionPolygon(host.textPolygon, box.polygon);
     }
     return regions;
   }
@@ -138,6 +151,7 @@ class BoxMerger {
           final MergedRegion b = out[j];
           final MergedRegion merged = MergedRegion(
             polygon: _unionPolygon(a.polygon, b.polygon),
+            textPolygon: _unionPolygon(a.textPolygon, b.textPolygon),
             branches: <int>{...a.branches, ...b.branches},
             score: math.max(a.score, b.score),
           );
@@ -152,6 +166,74 @@ class BoxMerger {
     return out;
   }
 
+  /// 按文字四边形分行后从左到右排序，识别窗 padding 不参与阅读顺序。
+  ///
+  /// 同行判定只比较成员间的局部字带重叠，不让其他区域的大标题放宽容差；
+  /// 桶内所有成员都需兼容，避免逐个偏移的区域把上下两行串成一行。
+  static List<MergedRegion> sortReadingOrder(List<MergedRegion> regions) {
+    final List<MergedRegion> byTop = List<MergedRegion>.of(regions)
+      ..sort((a, b) => a.textBounds.center.dy.compareTo(b.textBounds.center.dy));
+    final List<List<MergedRegion>> rows = <List<MergedRegion>>[];
+    for (final MergedRegion region in byTop) {
+      List<MergedRegion>? matchingRow;
+      // 倾斜同行的远端片段可能晚于其他行出现，需要检查所有已有桶。
+      for (final List<MergedRegion> row in rows) {
+        if (row.every((member) => _sharesReadingRow(member.textPolygon, region.textPolygon))) {
+          matchingRow = row;
+          break;
+        }
+      }
+      if (matchingRow == null) {
+        rows.add(<MergedRegion>[region]);
+      } else {
+        matchingRow.add(region);
+      }
+    }
+    final List<MergedRegion> sorted = <MergedRegion>[];
+    for (final List<MergedRegion> row in rows) {
+      row.sort((a, b) => a.textBounds.left.compareTo(b.textBounds.left));
+      sorted.addAll(row);
+    }
+    return sorted;
+  }
+
+  /// [a]/[b] 必须在双方各自的行法向上都重叠，避免单向投影把远处异向文字归入旧行。
+  static bool _sharesReadingRow(List<ui.Offset> a, List<ui.Offset> b) {
+    return _overlapsReadingBand(a, b) && _overlapsReadingBand(b, a);
+  }
+
+  /// 把 [a]/[b] 投影到 [a] 的行法向，比较局部字高与纵向重叠。
+  ///
+  /// 长倾斜行的 AABB 高度包含行向升降，不能用作同行容差；退化框各自成行。
+  static bool _overlapsReadingBand(List<ui.Offset> a, List<ui.Offset> b) {
+    const double minimumOverlapRatio = 0.5;
+    if (a.length != 4 || b.length != 4) {
+      return false;
+    }
+    final List<ui.Offset> ordered = orderQuadByYThenX(a);
+    final ui.Offset along = ordered[1] - ordered[0] + ordered[2] - ordered[3];
+    final double length = along.distance;
+    if (!length.isFinite || length <= 0) {
+      return false;
+    }
+    final ui.Offset normal = ui.Offset(-along.dy / length, along.dx / length);
+    final List<ui.Offset> first = <ui.Offset>[
+      for (final point in a) ui.Offset(0, point.dx * normal.dx + point.dy * normal.dy),
+    ];
+    final List<ui.Offset> second = <ui.Offset>[
+      for (final point in b) ui.Offset(0, point.dx * normal.dx + point.dy * normal.dy),
+    ];
+    final ui.Rect firstBand = OcrGeometry.boundsOf(first);
+    final ui.Rect secondBand = OcrGeometry.boundsOf(second);
+    final double shortHeight = math.min(firstBand.height, secondBand.height);
+    if (!shortHeight.isFinite || shortHeight <= 0) {
+      return false;
+    }
+    final double overlap = math.min(firstBand.bottom, secondBand.bottom) - math.max(firstBand.top, secondBand.top);
+    final double centerDistance = (firstBand.center.dy - secondBand.center.dy).abs();
+    return overlap >= shortHeight * minimumOverlapRatio && centerDistance <= shortHeight * minimumOverlapRatio;
+  }
+
   /// 构造识别窗：优先取最贴合字带的成员框，四周与行向外扩。
   ///
   /// 检测框紧贴笔画时，模型看不到字的上下沿与行首行尾，外扩能补回这部分
@@ -162,17 +244,19 @@ class BoxMerger {
     int imageWidth,
     int imageHeight,
   ) {
-    final ui.Rect r = region.bounds;
-    final double shortSide = math.min(r.width, r.height);
+    final List<ui.Offset> ordered = orderQuadByYThenX(region.polygon);
+    if (ordered.length != 4) {
+      return const <ui.Offset>[];
+    }
+    final double width = math.max((ordered[1] - ordered[0]).distance, (ordered[2] - ordered[3]).distance);
+    final double height = math.max((ordered[3] - ordered[0]).distance, (ordered[2] - ordered[1]).distance);
+    // 外扩量按文字局部边长计算，倾斜行的轴对齐包围盒高度不代表字高。
+    final double shortSide = math.min(width, height);
     final double pad = shortSide * config.regionPadRatio;
-    final double horizontal = r.width >= r.height
-        ? shortSide * config.regionPadLongRatio
-        : 0;
-    final double vertical = r.height > r.width
-        ? shortSide * config.regionPadLongRatio
-        : 0;
+    final double horizontal = width >= height ? shortSide * config.regionPadLongRatio : 0;
+    final double vertical = height > width ? shortSide * config.regionPadLongRatio : 0;
     return padPolygon(
-      region.polygon,
+      ordered,
       pad,
       imageWidth,
       imageHeight,
@@ -181,20 +265,10 @@ class BoxMerger {
     );
   }
 
-  /// 两个矩形的外包多边形，用于碎片拼接。
-  static List<ui.Offset> _unionPolygon(
-    List<ui.Offset> a,
-    List<ui.Offset> b,
-  ) {
-    final ui.Rect merged = OcrGeometry.boundsOf(a).expandToInclude(
-      OcrGeometry.boundsOf(b),
-    );
-    return <ui.Offset>[
-      merged.topLeft,
-      merged.topRight,
-      merged.bottomRight,
-      merged.bottomLeft,
-    ];
+  /// 求成员框 [a]/[b] 的最小面积包围框，合并碎片时保留文字行的倾斜方向。
+  static List<ui.Offset> _unionPolygon(List<ui.Offset> a, List<ui.Offset> b) {
+    final List<ui.Offset> merged = OcrGeometry.minAreaRect(<ui.Offset>[...a, ...b]);
+    return orderQuadByYThenX(merged);
   }
 
   /// 判断两个区域是否属于同一行且间隔够近。
@@ -232,6 +306,9 @@ class RecognizeCandidate {
     required this.label,
     required this.scale,
     required this.enhanced,
+    required this.chars,
+    required this.quad,
+    required this.timesteps,
   });
 
   final String text;
@@ -239,6 +316,15 @@ class RecognizeCandidate {
   final String label;
   final double scale;
   final bool enhanced;
+
+  /// 该候选解出的逐字符时间步区间，用于择优后生成字符框。
+  final List<DecodedChar> chars;
+
+  /// 识别窗在候选图坐标系下的四边形。
+  final List<ui.Offset> quad;
+
+  /// 识别输出的时间步总数，字符框按它换算回输入列。
+  final int timesteps;
 }
 
 /// 择优打分。

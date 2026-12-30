@@ -12,18 +12,12 @@ import 'ocr_geometry.dart';
 /// 水平矩形；双线性映射会在此基础上产生几何畸变，把字横向拉歪，识别模型
 /// 据此读错。
 class PerspectiveWarp {
-  PerspectiveWarp._(Float64List inverse)
-      : _m0 = inverse[0],
-        _m1 = inverse[1],
-        _m2 = inverse[2],
-        _m3 = inverse[3],
-        _m4 = inverse[4],
-        _m5 = inverse[5],
-        _m6 = inverse[6],
-        _m7 = inverse[7],
-        _m8 = inverse[8];
+  PerspectiveWarp._(this._forward, this._inverse);
 
-  final double _m0, _m1, _m2, _m3, _m4, _m5, _m6, _m7, _m8;
+  final Float64List _forward;
+  final Float64List _inverse;
+
+  static const double _singularTolerance = 1e-12;
 
   /// 构造把 [quad]（左上、右上、右下、左下）映射到 [width]×[height] 矩形的变换。
   ///
@@ -35,10 +29,10 @@ class PerspectiveWarp {
     int width,
     int height,
   ) {
-    if (quad.length != 4 || width <= 0 || height <= 0) {
+    if (quad.length != 4 || width <= 1 || height <= 1 || quad.any((point) => !point.dx.isFinite || !point.dy.isFinite)) {
       return null;
     }
-    final Float64List forward = _solveTransform(
+    final Float64List? forward = _solveTransform(
       quad,
       <ui.Offset>[
         ui.Offset.zero,
@@ -47,18 +41,28 @@ class PerspectiveWarp {
         ui.Offset(0, height - 1.0),
       ],
     );
+    if (forward == null) {
+      return null;
+    }
     final Float64List? inverse = _invert3x3(forward);
-    return inverse == null ? null : PerspectiveWarp._(inverse);
+    return inverse == null ? null : PerspectiveWarp._(forward, inverse);
   }
 
-  ui.Offset sourceAt(double x, double y) {
-    final double w = _m6 * x + _m7 * y + _m8;
-    if (w.abs() < 1e-12) {
-      return ui.Offset.zero;
+  /// 把裁剪图的像素索引 [x]/[y] 回投到源图。
+  ui.Offset sourceAt(double x, double y) => _project(_inverse, x, y);
+
+  /// 把源图中的 [point] 投影到同一裁剪平面，供文本边界与响应列相交。
+  ui.Offset cropAt(ui.Offset point) => _project(_forward, point.dx, point.dy);
+
+  /// 用齐次矩阵 [matrix] 变换坐标；无穷远点保留为非有限值供调用方拒绝。
+  static ui.Offset _project(Float64List matrix, double x, double y) {
+    final double w = matrix[6] * x + matrix[7] * y + matrix[8];
+    if (w.abs() < _singularTolerance) {
+      return const ui.Offset(double.nan, double.nan);
     }
     return ui.Offset(
-      (_m0 * x + _m1 * y + _m2) / w,
-      (_m3 * x + _m4 * y + _m5) / w,
+      (matrix[0] * x + matrix[1] * y + matrix[2]) / w,
+      (matrix[3] * x + matrix[4] * y + matrix[5]) / w,
     );
   }
 
@@ -66,7 +70,7 @@ class PerspectiveWarp {
   ///
   /// 固定 `h22 = 1` 消去齐次尺度自由度，剩下的 8 个未知量由四组对应点
   /// 构成的线性方程组唯一确定。
-  static Float64List _solveTransform(List<ui.Offset> src, List<ui.Offset> dst) {
+  static Float64List? _solveTransform(List<ui.Offset> src, List<ui.Offset> dst) {
     // 8 个未知量：h00 h01 h02 h10 h11 h12 h20 h21，h22 固定为 1。
     final List<Float64List> rows = <Float64List>[];
     final Float64List rhs = Float64List(8);
@@ -82,7 +86,7 @@ class PerspectiveWarp {
     }
     final Float64List? solved = _gauss(rows, rhs);
     if (solved == null) {
-      return Float64List.fromList(<double>[1, 0, 0, 0, 1, 0, 0, 0, 1]);
+      return null;
     }
     return Float64List.fromList(<double>[
       solved[0], solved[1], solved[2],
@@ -152,26 +156,11 @@ class PerspectiveWarp {
   }
 }
 
-/// 把四点整理为「左上、右上、右下、左下」。
+/// 把四点整理为「左上、右上、右下、左下」，保持凸四边形的环序。
 ///
-/// 策略是「先按 y 取上下两组、再在组内按 x」。相比按质心角度排序，这个做法
-/// 在细长文本框上更稳：质心角度排序在框极度扁平、上下顶点 y 相近时会因
-/// 浮点抖动而换序，导致裁剪出的图上下翻转。
-List<ui.Offset> orderQuadByYThenX(List<ui.Offset> pts) {
-  if (pts.length != 4) {
-    return List<ui.Offset>.of(pts);
-  }
-  final List<ui.Offset> sorted = List<ui.Offset>.of(pts)
-    ..sort((ui.Offset a, ui.Offset b) {
-      if (a.dy != b.dy) return a.dy.compareTo(b.dy);
-      return a.dx.compareTo(b.dx);
-    });
-  final ui.Offset tl = sorted[0].dx <= sorted[1].dx ? sorted[0] : sorted[1];
-  final ui.Offset tr = sorted[0].dx <= sorted[1].dx ? sorted[1] : sorted[0];
-  final ui.Offset bl = sorted[2].dx <= sorted[3].dx ? sorted[2] : sorted[3];
-  final ui.Offset br = sorted[2].dx <= sorted[3].dx ? sorted[3] : sorted[2];
-  return <ui.Offset>[tl, tr, br, bl];
-}
+/// 角点沿质心排序，再从左上角开始；长倾斜行的左右端可能跨过上下高度范围，
+/// 因而不能用全局 y 排序把前后两个点分别当作上下边。
+List<ui.Offset> orderQuadByYThenX(List<ui.Offset> pts) => OcrGeometry.orderQuad(pts);
 
 /// 计算裁剪尺寸：宽取上下两边长较大者，高取左右两边长较大者。
 ///
@@ -317,18 +306,31 @@ List<ui.Offset> padPolygon(
   double extraX = 0,
   double extraY = 0,
 }) {
+  if (quad.length != 4 || imageWidth <= 1 || imageHeight <= 1) {
+    return const <ui.Offset>[];
+  }
+  final List<ui.Offset> ordered = orderQuadByYThenX(quad);
   final double px = pad + extraX;
   final double py = pad + extraY;
   if (px <= 0 && py <= 0) {
-    return List<ui.Offset>.of(quad);
+    return OcrGeometry.clampToImage(ordered, imageWidth, imageHeight);
   }
-  final ui.Rect r = OcrGeometry.boundsOf(quad);
-  final double maxX = imageWidth - 1.0;
-  final double maxY = imageHeight - 1.0;
-  return <ui.Offset>[
-    ui.Offset((r.left - px).clamp(0.0, maxX), (r.top - py).clamp(0.0, maxY)),
-    ui.Offset((r.right + px).clamp(0.0, maxX), (r.top - py).clamp(0.0, maxY)),
-    ui.Offset((r.right + px).clamp(0.0, maxX), (r.bottom + py).clamp(0.0, maxY)),
-    ui.Offset((r.left - px).clamp(0.0, maxX), (r.bottom + py).clamp(0.0, maxY)),
+  final size = cropSizeOf(ordered);
+  final warp = PerspectiveWarp.forQuad(ordered, size.width, size.height);
+  if (warp == null) {
+    return OcrGeometry.clampToImage(ordered, imageWidth, imageHeight);
+  }
+  // 在裁剪平面的局部边方向扩窗，源图的倾斜方向不受绝对坐标影响。
+  final double maxColumn = size.width - 1.0;
+  final double maxRow = size.height - 1.0;
+  final List<ui.Offset> expanded = <ui.Offset>[
+    warp.sourceAt(-px, -py),
+    warp.sourceAt(maxColumn + px, -py),
+    warp.sourceAt(maxColumn + px, maxRow + py),
+    warp.sourceAt(-px, maxRow + py),
   ];
+  if (expanded.any((point) => !point.dx.isFinite || !point.dy.isFinite)) {
+    return OcrGeometry.clampToImage(ordered, imageWidth, imageHeight);
+  }
+  return OcrGeometry.clampToImage(expanded, imageWidth, imageHeight);
 }

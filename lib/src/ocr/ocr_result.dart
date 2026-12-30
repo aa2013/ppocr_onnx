@@ -9,6 +9,7 @@ class OcrLine {
     required this.text,
     required this.confidence,
     required this.polygon,
+    this.chars = const <OcrChar>[],
   });
 
   /// 识别出的文字内容。
@@ -18,6 +19,30 @@ class OcrLine {
   final double confidence;
 
   /// 文本区域在原图坐标系下的四个角点，顺序为左上、右上、右下、左下。
+  final List<ui.Offset> polygon;
+
+  /// 逐字符结果，顺序与 [text] 的字符顺序一致；为空表示该行没有字符级几何。
+  final List<OcrChar> chars;
+
+  /// 四个角点的轴对齐外接矩形。
+  ui.Rect get bounds => OcrGeometry.boundsOf(polygon);
+}
+
+/// 单个字符的识别结果与原图坐标下的四边形。
+class OcrChar {
+  const OcrChar({
+    required this.text,
+    required this.confidence,
+    required this.polygon,
+  });
+
+  /// 识别出的字符。
+  final String text;
+
+  /// 该字符在识别输出各时间步上的平均置信度，范围 0~1。
+  final double confidence;
+
+  /// 字符区域在原图坐标系下的四个角点，顺序为左上、右上、右下、左下。
   final List<ui.Offset> polygon;
 
   /// 四个角点的轴对齐外接矩形。

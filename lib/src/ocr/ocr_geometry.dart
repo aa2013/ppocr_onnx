@@ -140,6 +140,21 @@ class OcrGeometry {
     ];
   }
 
+  /// 把 [points] 夹到源图的有效像素索引内，保留四边形次序与非轴对齐形状。
+  ///
+  /// DB 外扩与最小面积包围框均可能越过图像边缘；无效尺寸或非有限点返回空几何。
+  static List<ui.Offset> clampToImage(List<ui.Offset> points, int imageWidth, int imageHeight) {
+    if (imageWidth <= 0 || imageHeight <= 0 || points.any((point) => !point.dx.isFinite || !point.dy.isFinite)) {
+      return const <ui.Offset>[];
+    }
+    final double maxX = imageWidth - 1.0;
+    final double maxY = imageHeight - 1.0;
+    return <ui.Offset>[
+      for (final ui.Offset point in points)
+        ui.Offset(point.dx.clamp(0.0, maxX), point.dy.clamp(0.0, maxY)),
+    ];
+  }
+
   /// 求点集的轴对齐外接矩形。
   static ui.Rect boundsOf(List<ui.Offset> points) {
     if (points.isEmpty) {

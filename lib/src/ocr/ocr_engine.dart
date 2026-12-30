@@ -8,9 +8,11 @@ import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
 import 'package:image/image.dart' as img;
 
 import 'branch_preprocessor.dart';
+import 'char_box_mapper.dart';
 import 'ctc_decoder.dart';
 import 'db_postprocess.dart';
 import 'image_preprocessor.dart';
+import 'ocr_geometry.dart';
 import 'ocr_result.dart';
 import 'ocr_diagnostics.dart';
 import 'result_merger.dart';
@@ -217,6 +219,7 @@ class OcrEngine {
       final img.Image source = await compute(OcrPreprocessor.decode, imageBytes);
       final MergedRegion region = MergedRegion(
         polygon: quad,
+        textPolygon: quad,
         branches: <int>{0},
         score: 1.0,
       );
@@ -322,10 +325,10 @@ class OcrEngine {
       final List<BranchBox> boxes = <BranchBox>[
         for (final DbBox detected in detectedBoxes)
           BranchBox(
-            polygon: <ui.Offset>[
-              for (final ui.Offset p in detected.polygon)
-                ui.Offset(p.dx / scale, p.dy / scale),
-            ],
+            // DB 外扩可能越过有效图像或进入检测补边，回原图后统一裁限。
+            polygon: OcrGeometry.clampToImage(<ui.Offset>[
+              for (final ui.Offset p in detected.polygon) p / scale,
+            ], source.width, source.height),
             score: detected.score,
             branchIndex: i,
             branchName: branch.name,
@@ -390,15 +393,62 @@ class OcrEngine {
     if (best == null) {
       return null;
     }
+    // 合并得到的旋转包围框仍可能越界，行框与字符单元共用裁限后的文字四边形。
+    final List<ui.Offset> textQuad = OcrGeometry.clampToImage(region.textPolygon, source.width, source.height);
     return OcrLine(
       text: best.text,
       confidence: best.confidence,
-      polygon: region.polygon,
+      polygon: textQuad,
+      chars: _buildChars(best, textQuad, source.width, source.height),
     );
   }
 
-  /// 在某一张候选图上识别一个区域，返回候选结果。
+  /// 用最优候选的 CTC token 生成原图坐标下的连续选择单元。
   ///
+  /// [textQuad] 是不含识别 padding 的完整文字四边形，先统一到候选图坐标，
+  /// 完成透视切分后仅除一次候选缩放倍数，并按原图宽高限制浮点回投的边缘误差。
+  /// token 拼接或几何无效时只省略字符框，不更改行文本；一个 token 可以包含
+  /// 多个 UTF-16 码元或多个 Unicode 码位。
+  static List<OcrChar> _buildChars(RecognizeCandidate candidate, List<ui.Offset> textQuad, int imageWidth, int imageHeight) {
+    final List<DecodedChar> decodedChars = candidate.chars;
+    final double scale = candidate.scale;
+    if (decodedChars.isEmpty || !scale.isFinite || scale <= 0) {
+      return const <OcrChar>[];
+    }
+    final StringBuffer tokens = StringBuffer();
+    for (final DecodedChar char in decodedChars) {
+      if (char.text.isEmpty) {
+        return const <OcrChar>[];
+      }
+      tokens.write(char.text);
+    }
+    if (tokens.toString() != candidate.text) {
+      return const <OcrChar>[];
+    }
+    final OcrCharMapper? mapper = OcrCharMapper.forQuad(candidate.quad);
+    if (mapper == null) {
+      return const <OcrChar>[];
+    }
+    final List<ui.Offset> textInVariant = <ui.Offset>[
+      for (final ui.Offset point in textQuad) point * scale,
+    ];
+    final List<List<ui.Offset>> quads = mapper.quadsOf(
+      decodedChars, timesteps: candidate.timesteps, textQuad: textInVariant);
+    if (quads.length != decodedChars.length) {
+      return const <OcrChar>[];
+    }
+    return <OcrChar>[
+      for (int i = 0; i < quads.length; i++)
+        OcrChar(
+          text: decodedChars[i].text,
+          confidence: decodedChars[i].confidence,
+          polygon: OcrGeometry.clampToImage(<ui.Offset>[
+            for (final ui.Offset point in quads[i]) point / scale,
+          ], imageWidth, imageHeight),
+        ),
+    ];
+  }
+
   /// 在某一张候选图上识别一个区域，返回候选结果。
   Future<RecognizeCandidate?> _recognizeVariant(
     _RecVariant variant,
@@ -406,21 +456,19 @@ class OcrEngine {
     OrtSession session,
     CtcDecoder decoder,
   ) async {
-    // 框坐标先换算到候选图的坐标系。
-    final List<ui.Offset> quad = <ui.Offset>[
-      for (final ui.Offset p in polygon)
-        ui.Offset(
-          (p.dx * variant.scale).clamp(0.0, variant.image.width - 1.0),
-          (p.dy * variant.scale).clamp(0.0, variant.image.height - 1.0),
-        ),
-    ];
-    final DecodedText? decoded =
+    // 识别窗先统一到候选图坐标，边缘约束与输出文字四边形使用同一像素索引规则。
+    final List<ui.Offset> quad = OcrGeometry.clampToImage(<ui.Offset>[
+      for (final ui.Offset p in polygon) p * variant.scale,
+    ], variant.image.width, variant.image.height);
+    final _RecognizeOutput? output =
         await _runRecognize(variant.image, quad, session, decoder);
-    return decoded == null ? null : _toCandidate(decoded, variant);
+    return output == null ? null : _toCandidate(output, variant, quad);
   }
 
   /// 对 image 中的 quad 后台构造输入和解码，原生推理保留在当前 isolate。
-  Future<DecodedText?> _runRecognize(
+  ///
+  /// 解码结果同时带出识别输出的时间步总数，字符框按它换算回输入列。
+  Future<_RecognizeOutput?> _runRecognize(
     img.Image image,
     List<ui.Offset> quad,
     OrtSession session,
@@ -444,21 +492,31 @@ class OcrEngine {
         'for $classCount classes',
       );
     }
+    final int timesteps = raw.length ~/ classCount;
     // 保留明细项并明确记为零：识别输出直接解码，未执行独立数值转换。
     _activeTiming?.record(OcrStep.outputConvert, 0);
     final DecodedText decoded =
         await _measure(OcrStep.ctc,
           () => compute(_decodeRecognition, (decoder, raw, classCount)));
-    return decoded.text.isEmpty ? null : decoded;
+    return decoded.text.isEmpty ? null : _RecognizeOutput(decoded, timesteps);
   }
 
-  static RecognizeCandidate _toCandidate(DecodedText decoded, _RecVariant variant) {
+  /// 把识别 [output] 与候选 [variant] 合并，保留候选图坐标下的识别窗 [quad]。
+  static RecognizeCandidate _toCandidate(
+    _RecognizeOutput output,
+    _RecVariant variant,
+    List<ui.Offset> quad,
+  ) {
+    final DecodedText decoded = output.decoded;
     return RecognizeCandidate(
       text: decoded.text,
       confidence: decoded.confidence,
       label: variant.label,
       scale: variant.scale,
       enhanced: false,
+      chars: decoded.chars,
+      quad: quad,
+      timesteps: output.timesteps,
     );
   }
 
@@ -470,45 +528,7 @@ class OcrEngine {
       region.polygon = BoxMerger.buildRecognitionWindow(
         region, mergeConfig, input.$2, input.$3);
     }
-    return _sortReadingOrder(regions);
-  }
-
-  /// 按阅读顺序排序：先按行（纵向中心）分桶，桶内按 x 升序。
-  ///
-  /// 行容差取最大字高的一半，避免轻微倾斜把同一行拆成两行。
-  static List<MergedRegion> _sortReadingOrder(List<MergedRegion> regions) {
-    if (regions.length < 2) {
-      return regions;
-    }
-    double maxHeight = 1.0;
-    for (final MergedRegion region in regions) {
-      maxHeight = math.max(maxHeight, region.bounds.height);
-    }
-    final double tolerance = math.max(6.0, maxHeight * 0.5);
-
-    final List<MergedRegion> byTop = List<MergedRegion>.of(regions)
-      ..sort((MergedRegion a, MergedRegion b) =>
-          a.bounds.center.dy.compareTo(b.bounds.center.dy));
-
-    final List<List<MergedRegion>> rows = <List<MergedRegion>>[];
-    for (final MergedRegion region in byTop) {
-      if (rows.isNotEmpty) {
-        final double rowCenter = rows.last.first.bounds.center.dy;
-        if ((region.bounds.center.dy - rowCenter).abs() <= tolerance) {
-          rows.last.add(region);
-          continue;
-        }
-      }
-      rows.add(<MergedRegion>[region]);
-    }
-
-    final List<MergedRegion> sorted = <MergedRegion>[];
-    for (final List<MergedRegion> row in rows) {
-      row.sort((MergedRegion a, MergedRegion b) =>
-          a.bounds.left.compareTo(b.bounds.left));
-      sorted.addAll(row);
-    }
-    return sorted;
+    return BoxMerger.sortReadingOrder(regions);
   }
 
   /// 执行检测模型，返回扁平化的概率图数据。
@@ -584,6 +604,16 @@ class BranchOutput {
   final img.Image image;
   final double scale;
   final List<BranchBox> boxes;
+}
+
+/// 单次区域识别的解码结果与输出时间步总数。
+class _RecognizeOutput {
+  const _RecognizeOutput(this.decoded, this.timesteps);
+
+  final DecodedText decoded;
+
+  /// 识别模型输出的时间步数量，字符时间步按它换算回输入列。
+  final int timesteps;
 }
 
 /// 识别候选图及其相对原图的缩放倍数。
