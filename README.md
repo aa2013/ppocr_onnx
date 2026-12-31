@@ -6,6 +6,10 @@
 
 PP-OCR ONNX 提供模型加载、文本检测与识别
 
+<p align="center">
+  <img src="doc/overlay_selection.gif" alt="文字叠层与选字" width="720">
+</p>
+
 ## 模型准备
 
 **包本身不携带模型，需要自行下载检测模型、识别模型和配套字典。目前已在 PP-OCRv6 上测试通过。**
@@ -76,6 +80,34 @@ worker 串行处理请求，支持并发 start 合并、失败后重试和重复
 - `OcrResult`：按阅读顺序排列的行、全文、检测/识别/总耗时，以及分步骤诊断。
 
 example 保留图片选择、模型目录选择、图片/模型路径复制、全文复制、快速/高精度切换、预览与结果列表双向高亮以及耗时信息。
+
+## 文字叠层与选字
+
+`OcrOverlayViewer` 把识别结果叠在图片上，文字层与图片共用一套坐标，缩放后选区仍与文字对齐。
+
+```dart
+// State 字段
+final _overlayKey = GlobalKey<OcrOverlayViewerState>();
+
+// build 内
+return OcrOverlayViewer(
+  key: _overlayKey,
+  image: FileImage(file),
+  lines: result.lines,
+  selectionEnabled: true,
+  onSelected: (line) {},                          // 单击命中的行，空白为 null
+  onLineSecondaryTap: (line, globalPosition) {},  // 行内右键，空白处仍交给宿主菜单
+  onSelectionChanged: (selection) {},             // 拖选或双击得到的文字与矩形
+  onSelectionDragChanged: (dragging) {},          // 暂停宿主的图片平移与翻页
+);
+
+// 任意时机读取或清空选区
+final text = _overlayKey.currentState?.currentSelection?.text;
+_overlayKey.currentState?.clearSelection();
+```
+
+拖动按字符连续选中，双击选中整行，单击空白清除选区；复制动作由宿主完成，组件不写剪贴板。
+`showHoverHighlight: false` 关闭悬浮填充与描边，选区高亮不受影响。
 
 ## 平台与依赖
 

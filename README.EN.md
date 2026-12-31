@@ -6,6 +6,10 @@
 
 PP-OCR ONNX provides model loading, text detection, and text recognition.
 
+<p align="center">
+  <img src="doc/overlay_selection.gif" alt="Text overlay and selection" width="720">
+</p>
+
 ## Model Preparation
 
 **This package does not include models. Download the detection model, recognition model, and matching dictionary separately. It has been tested with PP-OCRv6.**
@@ -76,6 +80,34 @@ The regular engine rejects concurrent `run()` calls. The underlying platform plu
 - `OcrResult`: Lines in reading order, full text, detection/recognition/total timings, and per-step diagnostics.
 
 The example includes image selection, model directory selection, copying image/model paths, copying full text, switching between fast and accurate modes, synchronized highlighting between the preview and result list, and timing information.
+
+## Text Overlay and Selection
+
+`OcrOverlayViewer` draws recognition results over the image. Both layers share one coordinate system, so selections stay aligned with the text at any zoom level.
+
+```dart
+// State field
+final _overlayKey = GlobalKey<OcrOverlayViewerState>();
+
+// Inside build
+return OcrOverlayViewer(
+  key: _overlayKey,
+  image: FileImage(file),
+  lines: result.lines,
+  selectionEnabled: true,
+  onSelected: (line) {},                          // Hit line, or null for empty space
+  onLineSecondaryTap: (line, globalPosition) {},  // Line right-click; empty space stays with the host
+  onSelectionChanged: (selection) {},             // Text and rects from a drag or double-click
+  onSelectionDragChanged: (dragging) {},          // Pause the host's panning and paging
+);
+
+// Read or clear the selection at any time
+final text = _overlayKey.currentState?.currentSelection?.text;
+_overlayKey.currentState?.clearSelection();
+```
+
+Dragging selects continuously by character, double-click selects a whole line, and clicking empty space clears the selection. Copying is up to the host; the widget never writes to the clipboard.
+`showHoverHighlight: false` turns off the hover fill and stroke while selection highlighting is unaffected.
 
 ## Platforms and Dependencies
 
